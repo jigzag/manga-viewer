@@ -1074,10 +1074,11 @@ let updCheck = null;                       // {done, total} while checking
 const deadSeries = store.get('deadSeries', {});
 const DEAD_AFTER = 2;
 const isDead = key => (deadSeries[key]?.n || 0) >= DEAD_AFTER;
-function noteReach(key, ok) {
+// sure: the miss was already re-checked (a check started by hand), so flag it right away.
+function noteReach(key, ok, sure = false) {
   const was = isDead(key);
   if (ok) { if (!deadSeries[key]) return false; delete deadSeries[key]; }
-  else deadSeries[key] = { n: (deadSeries[key]?.n || 0) + 1, since: deadSeries[key]?.since || Date.now() };
+  else deadSeries[key] = { n: Math.max((deadSeries[key]?.n || 0) + 1, sure ? DEAD_AFTER : 0), since: deadSeries[key]?.since || Date.now() };
   store.set('deadSeries', deadSeries);
   return !was && isDead(key); // just became unreachable
 }
@@ -1123,14 +1124,18 @@ async function checkUpdates(manual = false) {
         if (!fresh) return;
         // Nothing new: is the address still answering at all? The last chapter the series
         // is known to have, then the one last read, asked for fresh.
+        // (Every format, as opening the chapter would: a site may change two parts at once.)
+        // A check started by hand looks twice, a moment apart, and then flags at once rather
+        // than waiting for the next check.
         let reach = fresh.length > 0;
-        if (!reach) {
-          const base = { ...s.src, ...variantOf(fmt), custom: undefined };
-          reach = !!await exists(base, fmt.t, { maxDiff: 1, fresh: true }).catch(() => null) ||
-            !!await exists({ ...s.src, custom: undefined }, toTenths(s.src.ch), { maxDiff: 1, fresh: true }).catch(() => null);
+        const base = { ...s.src, ...variantOf(fmt), custom: undefined }, read = { ...s.src, custom: undefined };
+        for (let i = 0; !reach && i < (manual ? 2 : 1); i++) {
+          if (i) await new Promise(r => setTimeout(r, 1500));
+          reach = !!await exists(base, fmt.t, { fresh: true }).catch(() => null) ||
+            !!await exists(read, toTenths(read.ch), { fresh: true }).catch(() => null);
           if (!alive()) return;
         }
-        if (noteReach(s.key, reach)) lost.push(s.name);
+        if (noteReach(s.key, reach, manual)) lost.push(s.name);
         if (fresh.length) {
           saveChapters(s.key, fresh, true);
           const u = updates[s.key] ||= { ts: [] };

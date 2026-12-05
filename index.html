@@ -490,7 +490,7 @@ function loadChapter(ch, startPos = 0, anchor = -1, v = state.src, verified = fa
     state.total = firstMissing - 1;
     if (state.total === 0) {
       // e.g. typed "80" while on chapter_79/0.webp but this one is chapter-80/page_0.webp
-      const fail = () => {
+      const fail = (triedMove = false) => {
         state.loading = null; updateBusy();
         msg.textContent = `第${ch}話の画像が見つかりません\n${pageUrl(src, ch, 1)}`;
         pageno.textContent = '';
@@ -499,6 +499,20 @@ function loadChapter(ch, startPos = 0, anchor = -1, v = state.src, verified = fa
         const t = toTenths(ch);
         if (!src.custom && !src.aid && knownChapters(src).some(h => h.t === t && !h.custom)) {
           const key = seriesKey(src);
+          // A known kind of domain move (.online → .site): if the chapter is there, move the
+          // series over and open it from there instead.
+          const alt = movedHost(src);
+          if (alt && !triedMove) {
+            msg.textContent = `第${ch}話の画像が見つかりません\n新しいアドレスの候補（${hostMoveLabel(src, alt)}）を確認しています…`;
+            return answersAt(alt, t).then(hit => {
+              if (token !== state.loadToken) return;
+              if (!hit) return fail(true);
+              moveSeries(key, alt, { sameFormat: true });
+              state.src = { ...state.src, tpl: alt.tpl };
+              loadChapter(ch, startPos, anchor, hit, true);
+              msgNote(`サイトのアドレスが変わっていたので付け替えました\n${hostMoveLabel(src, alt)}`);
+            });
+          }
           if (!isDead(key)) {
             deadSeries[key] = { n: DEAD_AFTER, since: deadSeries[key]?.since || Date.now() };
             store.set('deadSeries', deadSeries);
@@ -1098,7 +1112,7 @@ async function checkUpdates(manual = false) {
   const series = watchedSeries();
   const me = updCheck = { done: 0, total: series.length };
   const alive = () => updCheck === me;
-  const found = [], lost = [];
+  const found = [], lost = [], relocated = [];
   refreshUpdates();
   try {
     for (const s of series) {
@@ -1135,6 +1149,18 @@ async function checkUpdates(manual = false) {
             !!await exists(read, toTenths(read.ch), { fresh: true }).catch(() => null);
           if (!alive()) return;
         }
+        // Not answering: a known kind of domain move (.online → .site)? Then move it over.
+        const alt = !reach && movedHost(s.src);
+        if (alt) {
+          const hit = await answersAt({ ...alt, ...variantOf(fmt) }, fmt.t) || await answersAt(alt, toTenths(alt.ch));
+          if (!alive()) return;
+          if (hit) {
+            moveSeries(s.key, alt, { name: s.name, sameFormat: true });
+            relocated.push(`${s.name}（${hostMoveLabel(s.src, alt)}）`);
+            me.done++; refreshUpdates();
+            continue;
+          }
+        }
         if (noteReach(s.key, reach, manual)) lost.push(s.name);
         if (fresh.length) {
           saveChapters(s.key, fresh, true);
@@ -1150,8 +1176,11 @@ async function checkUpdates(manual = false) {
     store.set('updatesAt', Date.now());
     if (found.length) notifyUpdates(found);
     else if (manual) flash('新着はありません');
-    if (lost.length) msgNote(`画像を取得できなくなった作品があります（ホームの ⚠）
-${lost.join('、')}`);
+    const notes = [
+      ...(relocated.length ? [`サイトのアドレスが変わっていたので付け替えました\n${relocated.join('\n')}`] : []),
+      ...(lost.length ? [`画像を取得できなくなった作品があります（ホームの ⚠）\n${lost.join('、')}`] : []),
+    ];
+    if (notes.length) msgNote(notes.join('\n\n'));
   } finally {
     if (alive()) { updCheck = null; refreshUpdates(); }
   }
@@ -1360,15 +1389,46 @@ function renderHome() {
 // added date carry over; the chapter list, found at the old address, is fetched again.
 function relinkSeries(key, name, latest) {
   const cur = pageUrl({ ...latest.src, custom: undefined }, latest.src.ch, 1);
+  // A known kind of move (.online → .site) is offered ready-made.
+  const guess = movedHost(latest.src);
   const v = prompt(`「${name}」の新しいアドレス
 どの話でもよいので、ページの画像のURLを貼ってください。
-読んだ位置・名前・表紙はそのまま引き継ぎ、話一覧は新しいアドレスで取り直します。`, cur);
+読んだ位置・名前・表紙はそのまま引き継ぎ、話一覧は新しいアドレスで取り直します。` +
+    (guess ? '\n（よくある引っ越し先のアドレスを入れてあります）' : ''), guess ? pageUrl({ ...guess, custom: undefined }, guess.ch, 1) : cur);
   if (v === null || !v.trim() || v.trim() === cur) return;
   const src = parseInput(v.trim());
   if (typeof src === 'string') return alert(src);
   if (src.aid) return alert('FC2アルバムのURLには付け替えできません');
-  const newKey = seriesKey(src);
-  const fmt = { tpl: src.tpl, hp: src.hp, sep: src.sep, pp: src.pp, ext: src.ext, chPad: src.chPad, pad: src.pad, first: src.first };
+  const newKey = moveSeries(key, src, { name });
+  // Open where the series was being read, at the new address, and fetch its chapter list.
+  const e = marks.history.find(x => seriesKey(x.src) === newKey);
+  home.classList.remove('on');
+  state.src = { ...e.src };
+  loadChapter(e.src.ch, e.pos, e.anchor ?? -1);
+  openLists('ch');
+}
+
+// Site moves seen in the wild: the same paths on a new top-level domain. A series that stops
+// answering is tried there before it is flagged, and moved over by itself if it answers.
+const DOMAIN_MOVES = [['online', 'site']];
+function movedHost(src) {
+  if (!src?.tpl || src.aid) return null;
+  const m = src.tpl.match(/^(https?:\/\/[^/?#]*?)\.([a-z]+)(?=[/:?#]|$)/i);
+  const to = m && DOMAIN_MOVES.find(([from]) => from === m[2].toLowerCase())?.[1];
+  return to ? { ...src, tpl: `${m[1]}.${to}${src.tpl.slice(m[0].length)}` } : null;
+}
+const hostMoveLabel = (a, b) => `${new URL(pageUrl(a, a.ch, 1)).hostname} → ${new URL(pageUrl(b, b.ch, 1)).hostname}`;
+// Chapter t (tenths) of the series at src's address, any format, asked for fresh; the hit or null.
+const answersAt = (src, t) => exists({ ...src, custom: undefined }, t, { fresh: true }).catch(() => null);
+
+// Moves everything kept about series `key` to src's address and returns the new key.
+// sameFormat: only the address changed (a domain move), so each chapter keeps its own
+// file format and the chapter list stays; otherwise all take src's format and the list goes.
+function moveSeries(key, src, { name, sameFormat = false } = {}) {
+  name ??= seriesTitle(key, marks.history.find(e => seriesKey(e.src) === key)?.name || '');
+  const newKey = seriesKey(src), added = addedOf(key); // (before the history moves)
+  const fmt = sameFormat ? { tpl: src.tpl }
+    : { tpl: src.tpl, hp: src.hp, sep: src.sep, pp: src.pp, ext: src.ext, chPad: src.chPad, pad: src.pad, first: src.first };
   const moved = e => ({ ...e, src: { ...e.src, ...fmt, custom: undefined } });
   const mine = e => seriesKey(e.src) === key;
   // Another series already at the new address: the two become one (newest per chapter wins).
@@ -1385,22 +1445,21 @@ function relinkSeries(key, name, latest) {
     if (seriesTitles[newKey] === undefined) seriesTitles[newKey] = seriesTitles[key] ?? (name !== seriesName(src) ? name : undefined);
     if (seriesTitles[newKey] === undefined) delete seriesTitles[newKey];
     if (seriesCovers[key] && !seriesCovers[newKey]) seriesCovers[newKey] = seriesCovers[key];
-    seriesAdded[newKey] = Math.min(seriesAdded[newKey] || Infinity, addedOf(key));
+    seriesAdded[newKey] = Math.min(seriesAdded[newKey] || Infinity, added);
+    // Same chapters at the new address: their new-chapter marks still hold.
+    if (sameFormat && updates[key] && !updates[newKey]) updates[newKey] = updates[key];
     for (const o of [seriesTitles, seriesCovers, seriesAdded, updates]) delete o[key];
     delete deadSeries[newKey];
     store.set('seriesTitles', seriesTitles); store.set('seriesCovers', seriesCovers);
     store.set('seriesAdded', seriesAdded); store.set('updates', updates);
   }
+  const list = sameFormat ? chapterCache[key]?.list.filter(h => !h.custom) : null;
   delete chapterCache[key]; delete chapterCache[newKey];
+  if (list?.length) chapterCache[newKey] = { list, at: Date.now() };
   store.set('chapters', chapterCache);
-  delete deadSeries[key]; store.set('deadSeries', deadSeries);
+  delete deadSeries[key]; delete deadSeries[newKey]; store.set('deadSeries', deadSeries);
   refreshUpdates();
-  // Open where the series was being read, at the new address, and fetch its chapter list.
-  const e = marks.history.find(x => seriesKey(x.src) === newKey);
-  home.classList.remove('on');
-  state.src = { ...e.src };
-  loadChapter(e.src.ch, e.pos, e.anchor ?? -1);
-  openLists('ch');
+  return newKey;
 }
 
 // Everything kept about a series: its history, chapter list, new-chapter marks, name and

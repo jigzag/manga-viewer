@@ -1280,11 +1280,58 @@ function renderHome() {
     return homeCard(e, name, `第${e.src.ch}話 ${e.pos + 1}ページまで　·　${fmtTime(e.at)}`, () => openEntry(e), [
       ...(updates[key] ? [['✓', 'この作品の新着を既読にする', () => markRead(key)]] : []),
       ['✎', '作品の名前を変える', () => renameSeries(key, name)],
+      ['🔗', 'アドレスを変えて話一覧を取り直す（サイトの引っ越しなど）', () => relinkSeries(key, name, e)],
       ['🖼', '作品名から表紙を探す', () => openCoverPicker(key, name)],
       ['✕', '作品を削除', () => deleteSeries(key, name)],
     ], key);
   })
     : [el('div', 'empty', '読んだ作品はまだありません。上に画像のURLを入れて開いてください。')]));
+}
+
+// The site moved (new domain, new folder …): point the series at a new address. Every
+// history entry keeps its chapter and page but takes the new URL format; name, cover and
+// added date carry over; the chapter list, found at the old address, is fetched again.
+function relinkSeries(key, name, latest) {
+  const cur = pageUrl({ ...latest.src, custom: undefined }, latest.src.ch, 1);
+  const v = prompt(`「${name}」の新しいアドレス
+どの話でもよいので、ページの画像のURLを貼ってください。
+読んだ位置・名前・表紙はそのまま引き継ぎ、話一覧は新しいアドレスで取り直します。`, cur);
+  if (v === null || !v.trim() || v.trim() === cur) return;
+  const src = parseInput(v.trim());
+  if (typeof src === 'string') return alert(src);
+  if (src.aid) return alert('FC2アルバムのURLには付け替えできません');
+  const newKey = seriesKey(src);
+  const fmt = { tpl: src.tpl, hp: src.hp, sep: src.sep, pp: src.pp, ext: src.ext, chPad: src.chPad, pad: src.pad, first: src.first };
+  const moved = e => ({ ...e, src: { ...e.src, ...fmt, custom: undefined } });
+  const mine = e => seriesKey(e.src) === key;
+  // Another series already at the new address: the two become one (newest per chapter wins).
+  const merged = new Map();
+  for (const e of marks.history.map(e => mine(e) ? moved(e) : e)) {
+    const id = seriesKey(e.src) + '|' + e.src.ch;
+    if (!merged.has(id) || merged.get(id).at < e.at) merged.set(id, e);
+  }
+  marks.history = trimHistory([...merged.values()]);
+  store.set('history', marks.history);
+  // A bookmark left at the old address would bring the old series back on the next load.
+  store.set('bookmarksBackup', store.get('bookmarksBackup', []).filter(e => !mine(e)));
+  if (newKey !== key) {
+    if (seriesTitles[newKey] === undefined) seriesTitles[newKey] = seriesTitles[key] ?? (name !== seriesName(src) ? name : undefined);
+    if (seriesTitles[newKey] === undefined) delete seriesTitles[newKey];
+    if (seriesCovers[key] && !seriesCovers[newKey]) seriesCovers[newKey] = seriesCovers[key];
+    seriesAdded[newKey] = Math.min(seriesAdded[newKey] || Infinity, addedOf(key));
+    for (const o of [seriesTitles, seriesCovers, seriesAdded, updates]) delete o[key];
+    store.set('seriesTitles', seriesTitles); store.set('seriesCovers', seriesCovers);
+    store.set('seriesAdded', seriesAdded); store.set('updates', updates);
+  }
+  delete chapterCache[key]; delete chapterCache[newKey];
+  store.set('chapters', chapterCache);
+  refreshUpdates();
+  // Open where the series was being read, at the new address, and fetch its chapter list.
+  const e = marks.history.find(x => seriesKey(x.src) === newKey);
+  home.classList.remove('on');
+  state.src = { ...e.src };
+  loadChapter(e.src.ch, e.pos, e.anchor ?? -1);
+  openLists('ch');
 }
 
 // Everything kept about a series: its history, chapter list, new-chapter marks, name and

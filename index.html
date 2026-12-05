@@ -115,7 +115,7 @@
   #home header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   #home h1 { font-size: 20px; margin: 0; }
   #home h2 { font-size: 15px; color: var(--muted); margin: 0; font-weight: normal; }
-  #home .sec { display: flex; align-items: center; gap: 10px; margin: 24px 0 10px; }
+  #home .sec { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 24px 0 10px; }
   #home select { background: #222; color: var(--fg); border: 1px solid #444; border-radius: 4px;
     padding: 3px 6px; font-size: 12px; }
   #home .grow { flex: 1; }
@@ -134,6 +134,8 @@
   #home .sizes button:last-child { border-radius: 0 4px 4px 0; }
   #home .sizes button + button { border-left: none; }
   #home .sizes button.on { background: #1d3a5c; border-color: var(--accent); }
+  #home #deadOnly { color: #ff6b6b; }
+  #home #deadOnly.on { background: #4a1f1f; border-color: #ff6b6b; }
   #home .card { position: relative; cursor: pointer; min-width: 0; }
   #home .card .cover { display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 6px;
     background: #222; border: 1px solid #333; }
@@ -288,7 +290,8 @@
       <button id="homeGo">開く</button>
     </div>
     <div class="sec"><h2>作品</h2><select id="sortSeries" title="並び順"></select>
-      <span class="sizes" id="cardSizes" title="表紙の大きさ"></span></div>
+      <span class="sizes" id="cardSizes" title="表紙の大きさ"></span>
+      <button id="deadOnly" title="画像を取得できない作品だけを表示" style="display:none"></button></div>
     <div class="cards" id="homeSeries"></div>
   </div>
 </div>
@@ -1303,6 +1306,7 @@ function homeCard(e, title, sub, onOpen, acts, key) {
   return card;
 }
 
+let deadOnly = false;
 function renderHome() {
   if (!homeOpen()) return;
   // One card per series: its latest reading position (history is newest first).
@@ -1311,7 +1315,15 @@ function renderHome() {
     const key = seriesKey(e.src);
     if (!series.has(key)) series.set(key, e);
   }
-  const list = [...series].map(([key, e]) => ({ key, e, name: seriesTitle(key, e.name), added: addedOf(key) }))
+  // ⚠ filter: only the series whose address stopped answering (off again once none are left).
+  const dead = [...series.keys()].filter(isDead).length;
+  if (!dead) deadOnly = false;
+  $('deadOnly').style.display = dead ? '' : 'none';
+  $('deadOnly').textContent = deadOnly ? `⚠ 取得できない作品 ${dead} ✕` : `⚠ 取得できない ${dead}`;
+  $('deadOnly').title = deadOnly ? '絞り込みを解除してすべての作品を表示' : '画像を取得できない作品だけを表示';
+  $('deadOnly').classList.toggle('on', deadOnly);
+  const list = [...series].filter(([key]) => !deadOnly || isDead(key))
+    .map(([key, e]) => ({ key, e, name: seriesTitle(key, e.name), added: addedOf(key) }))
     .sort(SERIES_SORTS[seriesSort].cmp);
   $('homeSeries').replaceChildren(...(list.length ? list.map(({ key, e, name }) => {
     return homeCard(e, name, `第${e.src.ch}話 ${e.pos + 1}ページまで　·　${fmtTime(e.at)}`, () => openEntry(e), [
@@ -1478,6 +1490,7 @@ function openFromHome() {
 $('homeBtn').onclick = openHome;
 $('homeClose').onclick = closeHome;
 $('homeGo').onclick = openFromHome;
+$('deadOnly').onclick = () => { deadOnly = !deadOnly; renderHome(); };
 $('homeReadAll').onclick = () => markRead();
 $('homeCheck').onclick = () => $('checkUpd').onclick();
 

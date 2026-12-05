@@ -454,6 +454,8 @@ function loadChapter(ch, startPos = 0, anchor = -1, v = state.src, verified = fa
         if (token !== state.loadToken) return;
         inflight--;
         state.pages[n - 1] = { img, w: img.naturalWidth, h: img.naturalHeight };
+        // The address answers again: drop the ⚠ from the home screen.
+        if (!src.custom && !src.aid && deadSeries[seriesKey(src)]) { noteReach(seriesKey(src), true); renderHome(); }
         if (exts[ei] !== src.ext) { src.ext = exts[ei]; store.set('src', src); }
         // A fallback proved this wasn't the end after all: resume past it.
         if (firstMissing === n) { firstMissing = Infinity; next = n + 1; }
@@ -492,6 +494,17 @@ function loadChapter(ch, startPos = 0, anchor = -1, v = state.src, verified = fa
         state.loading = null; updateBusy();
         msg.textContent = `第${ch}話の画像が見つかりません\n${pageUrl(src, ch, 1)}`;
         pageno.textContent = '';
+        // A chapter the series is known to have won't load any more: the address has most
+        // likely changed. Flag it on the home screen at once (no need to wait for checks).
+        const t = toTenths(ch);
+        if (!src.custom && !src.aid && knownChapters(src).some(h => h.t === t && !h.custom)) {
+          const key = seriesKey(src);
+          if (!isDead(key)) {
+            deadSeries[key] = { n: DEAD_AFTER, since: deadSeries[key]?.since || Date.now() };
+            store.set('deadSeries', deadSeries);
+          }
+          msg.textContent += '\n\nサイトのアドレスが変わった可能性があります（ホームの 🔗 で付け替えられます）';
+        }
       };
       // A hand-set URL is used as given; no guessing other formats from it.
       if (verified || src.custom) return fail();

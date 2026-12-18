@@ -794,7 +794,7 @@ const variantOf = h => ({ hp: h.hp, sep: h.sep, pp: h.pp, ext: h.ext, first: h.f
 async function wholeFracs(src, t, from = 1, fresh = false) {
   const ts = Array.from({ length: 10 - from }, (_, j) => t + from + j);
   const ok = await Promise.all(ts.map(x => fresh
-    ? probe(bust(pageUrl(src, x / 10, 1)), PROBE_TIMEOUT * 2).then(r => r === 'ok')
+    ? probeFresh(pageUrl(src, x / 10, 1))
     : probeOk(pageUrl(src, x / 10, 1))));
   return ts.filter((_, j) => ok[j]).map(x => ({ t: x, ...variantOf(src) }));
 }
@@ -803,11 +803,11 @@ async function wholeFracs(src, t, from = 1, fresh = false) {
 // (55.2/page_0.jpg → 56.1/image_1.webp), so a miss right after a hit is re-checked in
 // every other format: whole number t, and t.1 (then t.2 … in whatever t.1 turned out to use).
 const CH_WIDE_MISSES = 1; // misses in a row that get this (each costs ~130 requests)
-async function wideCheck(src, t) {
-  const [whole, frac] = await Promise.all([exists(src, t, { minDiff: 2 }), exists(src, t + 1, { minDiff: 1 })]);
+async function wideCheck(src, t, fresh = false) {
+  const [whole, frac] = await Promise.all([exists(src, t, { minDiff: 2, fresh }), exists(src, t + 1, { minDiff: 1, fresh })]);
   if (whole) return [whole];
   if (!frac) return [];
-  return [frac, ...await wholeFracs({ ...src, ...variantOf(frac) }, t, 2)];
+  return [frac, ...await wholeFracs({ ...src, ...variantOf(frac) }, t, 2, fresh)];
 }
 
 // Scanned chapters plus any read ones (e.g. decimals the scan skipped).
@@ -864,7 +864,7 @@ async function walkChapters(src, start, dir, { tail = CH_SCAN_TAIL, wide = true,
     for (const [j, x] of ts.entries()) {
       let found = hits[j] ? [hits[j]] : fracs[j];
       if (!found.length && wide && misses < CH_WIDE_MISSES && !src.aid) {
-        found = await wideCheck(base, x);
+        found = await wideCheck(base, x, fresh);
         if (!alive()) return null;
         // The rest of this window was probed in the old format: redo it in the new one.
         restart = found.length > 0;
@@ -1077,9 +1077,14 @@ function editChapterUrl(key, h) {
 // The series in the history are checked for chapters past the latest known
 // one: on load (if the last check is older than UPDATE_EVERY), every UPDATE_EVERY while the
 // page is open, and on demand. Only UPDATE_TAIL numbers past the end are probed (one part
-// off the current format, plus their decimals), about 40 requests per series.
+// off the current format, plus their decimals), about 40 requests per series. The next
+// number is also looked for in every format (a site may change two parts at once, which
+// opening the chapter by hand would find): on every check started by hand, otherwise at
+// most once per UPDATE_WIDE_EVERY per series (it costs ~130 requests).
 const UPDATE_EVERY = 30 * 60 * 1000;
-const UPDATE_TAIL = 2;
+const UPDATE_TAIL = 3;
+const UPDATE_WIDE_EVERY = 3 * 60 * 60 * 1000;
+const updWideAt = store.get('updWideAt', {}); // seriesKey → last check in every format
 const updates = store.get('updates', {}); // seriesKey → {name, ts: [t…] not yet read, at}
 let updCheck = null;                       // {done, total} while checking
 // Series whose address stopped answering: seriesKey → {n: checks failed in a row, since}.
@@ -1126,10 +1131,12 @@ async function checkUpdates(manual = false) {
         const full = !chapterCache[s.key]?.list.some(h => !h.manual && !h.custom);
         // The numbers just past the end are asked for every check until they come out, so
         // they're always fetched fresh: a cached "missing" would hide them for good.
+        const wide = full || manual || Date.now() - (updWideAt[s.key] || 0) >= UPDATE_WIDE_EVERY;
         let fresh;
         try {
           fresh = await walkChapters({ ...s.src, ...variantOf(fmt), custom: undefined }, Math.floor(last.t / 10) * 10 + 10, 1,
-            full ? { alive, fresh: true } : { tail: UPDATE_TAIL, wide: false, fresh: true, alive });
+            full ? { alive, fresh: true } : { tail: UPDATE_TAIL, wide, fresh: true, alive });
+          if (fresh && wide) { updWideAt[s.key] = Date.now(); store.set('updWideAt', updWideAt); }
         } catch (err) {
           // One series failing must not stop the check of the ones after it.
           console.warn('新着チェック失敗', s.name, err);
@@ -1646,6 +1653,13 @@ const probe = (url, ms = PROBE_TIMEOUT) => new Promise(res => {
   img.src = url;
 });
 
+// Cache-busted and patient (re-checks, the new-chapter check): a request that times out is
+// asked once more rather than counted as missing.
+async function probeFresh(url) {
+  const r = await probe(bust(url), PROBE_TIMEOUT * 2);
+  return r === 'timeout' ? (await probe(bust(url), PROBE_TIMEOUT * 3)) === 'ok' : r === 'ok';
+}
+
 async function probeOk(url) {
   const r = await probe(url);
   return r === 'timeout' ? (await probe(url, PROBE_TIMEOUT * 2)) === 'ok' : r === 'ok';
@@ -1666,7 +1680,7 @@ async function exists(src, t, { minDiff = 0, maxDiff = Infinity, fresh = false }
     if (!group) continue;
     const ok = await Promise.all(group.map(v => {
       const url = pageUrl(src, t / 10, 1, v);
-      return fresh ? probe(bust(url), PROBE_TIMEOUT * 2).then(r => r === 'ok') : probeOk(url);
+      return fresh ? probeFresh(url) : probeOk(url);
     }));
     const i = ok.indexOf(true);
     if (i < 0) continue;
